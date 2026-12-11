@@ -3,6 +3,7 @@ const BWA = BurrowsWheelerAligner
 using Test, Random
 import BurrowsWheelerAligner.FASTA
 import BurrowsWheelerAligner.SAM
+import BurrowsWheelerAligner.FASTQ
 
 @testset "BurrowsWheelerAligner.jl" begin
     index_file = joinpath(@__DIR__, "data", "genome.fa")
@@ -49,7 +50,13 @@ import BurrowsWheelerAligner.SAM
     aln = BWA.align(aligner, record)
     @test length(aln) == 0
     
-    # todo implement getters and show for mem_aln_t
+    # alignments own their CIGAR (#8)
+    record = FASTA.Record("test", "GAGTTTTATCGCTTCCATGACGCAGAAGTTAACACTTTCGGATATTTCTGATGAGTCGAAAAATTATCTT")
+    f(aligner, record) = BWA.align(aligner, record)[1]
+    aln = f(aligner, record)
+    GC.gc(); GC.gc()
+    @test BWA.cigar(aln) == "70M"
+    @inferred BWA.align(aligner, record)
     
     ## pair-end
 
@@ -88,6 +95,19 @@ import BurrowsWheelerAligner.SAM
 
     @test SAM.position(sam1) == 561
     @test SAM.position(sam2) == 911
+    @inferred BWA.align(aligner, records)
+
+    # BWA converts sequences in place: input records must be left untouched
+    @test FASTA.sequence(r1) == "TGCGTTTATGGTACGCTGGACTTTGTGGGATACCCTCGCTTTCCTGCTCCTGTTGAGTTTATTGCTGCCG"
+    @test SAM.sequence(String, sam1) == FASTA.sequence(r1)
+
+    # FASTQ: quality is passed through
+    q1 = FASTQ.Record("test1", FASTA.sequence(r1), repeat("I", 70))
+    q2 = FASTQ.Record("test1", FASTA.sequence(r2), repeat("5", 70))
+    s1, s2 = BWA.align(aligner, (q1, q2))
+    GC.gc()
+    @test SAM.quality(String, s1) == repeat("I", 70)
+    @test SAM.quality(String, s2) == repeat("5", 70)
     
     ## pair-end with lots of records
     

@@ -133,11 +133,7 @@ function header(aligner::Aligner)
     ))
 end
 
-function close_alns(alns)
-    for aln in alns
-        ccall((:free, LibBWA.libbwa), Cvoid, (Ptr{UInt32},), aln.cigar)
-    end
-end
+c_free(ptr::Ptr) = ccall((:free, LibBWA.libbwa), Cvoid, (Ptr{Cvoid},), ptr)
 
 seq_pointer(record::Union{FASTA.Record, FASTQ.Record}) =
     Base.unsafe_convert(Ptr{Cchar}, record.data) + (first(FASTX.seq_data_part(record, 1:seqsize(record)))-1)*sizeof(Cchar)
@@ -159,15 +155,15 @@ function align(aligner::Aligner, record::Union{FASTA.Record, FASTQ.Record})
 
         ar = align_regions(aligner, record)
 
-        alns = LibBWA.mem_aln_t[]
-        for i=1:Int(ar.n)
-            ptr = ar.a + (i-1)*sizeof(LibBWA.mem_alnreg_t)
-            aln = LibBWA.mem_reg2aln(aligner.opt, aligner.index.bns, aligner.index.pac, seq_l, seq_ptr, ptr)
-            push!(alns, aln)
-
+        alns = Vector{Alignment}(undef, ar.n)
+        try
+            for i in eachindex(alns)
+                ptr = ar.a + (i-1)*sizeof(LibBWA.mem_alnreg_t)
+                alns[i] = Alignment(LibBWA.mem_reg2aln(aligner.opt, aligner.index.bns, aligner.index.pac, seq_l, seq_ptr, ptr))
+            end
+        finally
+            c_free(ar.a)
         end
-        ccall((:free, LibBWA.libbwa), Cvoid, (Ptr{LibBWA.mem_alnreg_t},), ar.a)
-        finalizer(close_alns, alns)
     end
     alns
 end
@@ -215,100 +211,84 @@ function convert_identifier(record)
     unsafe_convert(Ptr{Cchar}, identifierbuffer.data) + sizeof(Cchar) * (idx_start-1)
 end
 
-quality_pointer(record::FASTA.Record) = C_NULL
-quality_pointer(record::FASTQ.Record) = unsafe_convert(Ptr{Cchar}, FASTX.quality(record))
+# BWA reads the quality string without modifying it, so point directly into the record.
+# Only valid while `record` is preserved.
+quality_pointer(record::FASTA.Record) = Ptr{Cchar}(C_NULL)
+quality_pointer(record::FASTQ.Record) =
+    Ptr{Cchar}(pointer(record.data, first(FASTQ.quality_indices(record, 1:seqsize(record)))))
 
-function bseq1_t(record::Union{FASTA.Record, FASTQ.Record}, name_ptr, id::Int)
-
-    comment = C_NULL
-    seq = FASTX.sequence(record) 
-    qual = quality_pointer(record)
-    
-    bseq1 = LibBWA.bseq1_t(
-        length(seq),
+# BWA converts the input sequence to 2-bit encoding *in place*, so it can't point into the
+# record: copy it into `buf` at `offset` (null terminated). Only valid while `buf` and
+# `record` are preserved.
+function bseq1_t(record::Union{FASTA.Record, FASTQ.Record}, name_ptr::Ptr{Cchar}, id::Int,
+                 buf::Vector{UInt8}, offset::Int)
+    l_seq = seqsize(record)
+    l_seq > 0 && copyto!(buf, offset, record.data, first(FASTX.seq_data_part(record, 1:l_seq)), l_seq)
+    buf[offset + l_seq] = 0x00
+    LibBWA.bseq1_t(
+        l_seq,
         id,
         name_ptr,
-        comment,
-        unsafe_convert(Ptr{Cchar}, seq),
-        qual,
-        C_NULL,
+        Ptr{Cchar}(C_NULL), # comment
+        Ptr{Cchar}(pointer(buf, offset)),
+        quality_pointer(record),
+        Ptr{Cchar}(C_NULL), # sam, allocated by BWA
     )
 end
 
-function align(aligner::Aligner, records::Union{Tuple{FASTA.Record, FASTA.Record}, Tuple{FASTQ.Record, FASTQ.Record}})
+# Parse the first line of the SAM output allocated by BWA (one copy, owned by the record).
+function sam_record(sam::Ptr{Cchar})
+    sam == C_NULL && error("BWA did not produce a SAM record")
+    len = ccall(:strcspn, Csize_t, (Ptr{Cchar}, Cstring), sam, "\n")
+    data = Vector{UInt8}(undef, len)
+    GC.@preserve data unsafe_copyto!(pointer(data), Ptr{UInt8}(sam), len)
+    SAM.Record(data)
+end
+
+align(aligner::Aligner, records::Union{Tuple{FASTA.Record, FASTA.Record}, Tuple{FASTQ.Record, FASTQ.Record}}) =
+    align_pairs(aligner, (records,))[1]
+
+align(aligner::Aligner, records::AbstractVector{<:Union{Tuple{FASTA.Record, FASTA.Record}, Tuple{FASTQ.Record, FASTQ.Record}}}) =
+    align_pairs(aligner, records)
+
+# `records` is an indexable collection of (read1, read2) tuples
+function align_pairs(aligner::Aligner, records)
 
     pes0 = check_insert_size(aligner)
+    n_pairs = length(records)
 
     # As I need to add a null terminator to IDs, I need to allocate a new array and avoid it
     # being GC'ed. I use a global array to hold names.
     reset!(identifierbuffer)
-    id1 = convert_identifier(records[1])
-    id2 = convert_identifier(records[2])
-    identifiers = (id1,id2)
-    seqs = [bseq1_t(records[1], identifiers[1], 1), bseq1_t(records[2], identifiers[2], 2)]
-    
-    GC.@preserve seqs records identifiers pes0 begin
 
-        n_processed = 0
-        n = length(seqs)
-        LibBWA.mem_process_seqs(
-            aligner.opt, aligner.index.bwt, aligner.index.bns, aligner.index.pac, n_processed,
-            n, pointer(seqs), pointer(pes0)
-        )
-        
-        @assert seqs[1].sam != C_NULL
-        @assert seqs[2].sam != C_NULL
-
-        sam = split(unsafe_string(seqs[1].sam), '\n')[1]
-        r1 = SAM.Record(sam)
-
-        sam = split(unsafe_string(seqs[2].sam), '\n')[1]
-        r2 = SAM.Record(sam)
+    # one buffer holding copies of all sequences
+    buf = Vector{UInt8}(undef, sum(r -> seqsize(r[1]) + seqsize(r[2]) + 2, records; init = 0))
+    seqs = Vector{LibBWA.bseq1_t}(undef, 2n_pairs)
+    offset = 1
+    for (i, r) in enumerate(records)
+        seqs[2i-1] = bseq1_t(r[1], convert_identifier(r[1]), 1, buf, offset)
+        offset += seqsize(r[1]) + 1
+        seqs[2i]   = bseq1_t(r[2], convert_identifier(r[2]), 2, buf, offset)
+        offset += seqsize(r[2]) + 1
     end
 
-    (r1, r2)
-end
+    out = Vector{Tuple{SAM.Record, SAM.Record}}(undef, n_pairs)
 
-function align(aligner::Aligner, records::AbstractVector)
-
-    pes0 = check_insert_size(aligner)
-    reset!(identifierbuffer)
-    
-    identifiers = Array{Tuple{Ptr{Cchar},Ptr{Cchar}}}(undef, length(records))
-    for i in eachindex(records)
-        id1 = convert_identifier(records[i][1])
-        id2 = convert_identifier(records[i][2])
-        #@assert unsafe_string(id1) == unsafe_string(id2)
-        identifiers[i] = (id1,id2)
-    end
-
-    seqs = Array{LibBWA.bseq1_t}(undef, 2*length(records))
-    for (i,r) in enumerate(records)
-        seqs[2*(i-1)+1] = bseq1_t(r[1], identifiers[i][1], 1)
-        seqs[2*(i-1)+2] = bseq1_t(r[2], identifiers[i][2], 2)
-    end
-    
-    GC.@preserve seqs records identifiers pes0 begin
-
-        n_processed = 0
-        n = length(seqs)
-        LibBWA.mem_process_seqs(
-            aligner.opt, aligner.index.bwt, aligner.index.bns, aligner.index.pac, n_processed,
-            n, unsafe_convert(Ptr{LibBWA.bseq1_t}, seqs), unsafe_convert(Ptr{LibBWA.mem_pestat_t}, pes0)
-        )
-        
-        @assert any(s.sam != C_NULL for s in seqs)
-
-        out = Array{Tuple{SAM.Record, SAM.Record}}(undef, length(records))
-        
-        for i in eachindex(records)
-            sam = split(unsafe_string(seqs[2*(i-1)+1].sam), '\n')[1]
-            r1 = SAM.Record(sam)
-
-            sam = split(unsafe_string(seqs[2*(i-1)+2].sam), '\n')[1]
-            r2 = SAM.Record(sam)
-
-            out[i] = (r1,r2)
+    GC.@preserve seqs records buf identifierbuffer pes0 begin
+        try
+            n_processed = 0
+            LibBWA.mem_process_seqs(
+                aligner.opt, aligner.index.bwt, aligner.index.bns, aligner.index.pac, n_processed,
+                length(seqs), pointer(seqs), pointer(pes0)
+            )
+            for i in 1:n_pairs
+                out[i] = (sam_record(seqs[2i-1].sam), sam_record(seqs[2i].sam))
+            end
+        finally
+            # SAM strings are malloc'ed by BWA
+            for s in seqs
+                s.sam != C_NULL && c_free(s.sam)
+            end
         end
     end
 
