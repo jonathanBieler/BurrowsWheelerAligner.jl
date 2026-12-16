@@ -32,16 +32,28 @@ aln = BWA.align(aligner, record)[1]
 
 ### Paired-end alignment 
 
-In paired-end mode `align` will return `SAM` records (and return only the primary alignement):
+In paired-end mode `align` will return `SAM` records (and return only the primary alignement).
+
+The insert size distribution must be set before aligning pairs, either estimated from a sample of read pairs (like `bwa mem` does on each batch), or set manually :
 
 ```julia
     aligner = BWA.Aligner(index_file; paired = true, nthreads = 8)
+
+    # estimate from a sample of (read1, read2) tuples, ideally ~10k pairs or more
+    BWA.estimate_insert_size!(aligner, sample_pairs)
+
+    # or set it manually, equivalent to `bwa mem -I 420,42` (only the FR orientation is enabled)
+    BWA.set_insert_size!(aligner; mean = 420, std = 42)
+
+    BWA.insert_size(aligner) # inspect the distribution for each orientation (FF, FR, RF, RR)
 
     r1 = FASTA.Record("test1", "TGCGTTTATGGTACGCTGGACTTTGTGGGATACCCTCGCTTTCCTGCTCCTGTTGAGTTTATTGCTGCCG")
     r2 = FASTA.Record("test1", "AAAGGCAAGCGTAAAGGCGCTCGTCTTTGGTATGTAGGTGGTCAACAATTTTAATTGCAGGGGCTTCGGC")
     
     sam1, sam2 = BWA.align(aligner, (r1,r2))
 ```
+
+Calling `align` on pairs before the insert size is set throws an error. Call `estimate_insert_size!` or `set_insert_size!` again when switching to a library with a different insert size.
 
 Multithreading can be used by providing an array of paired records :
 
@@ -55,6 +67,7 @@ Multithreading can be used by providing an array of paired records :
         push!(records, (r1,r2))
     end
 
+    BWA.estimate_insert_size!(aligner, records)
     alns = BWA.align(aligner, records)
 ```
 
